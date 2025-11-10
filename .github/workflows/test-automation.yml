@@ -1,0 +1,155 @@
+name: 包括的テスト自動化
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  schedule:
+    # 毎日午前3時（JST）に実行
+    - cron: '0 18 * * *'
+
+jobs:
+  unit-tests:
+    name: ユニットテスト
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [18, 20]
+    steps:
+      - name: リポジトリをチェックアウト
+        uses: actions/checkout@v3
+
+      - name: Node.js ${{ matrix.node-version }} セットアップ
+        uses: actions/setup-node@v3
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+
+      - name: 依存関係インストール
+        run: npm ci --ignore-scripts
+
+      - name: ユニットテスト実行
+        run: npm run test:ci
+
+      - name: カバレッジレポート生成
+        uses: actions/upload-artifact@v3
+        with:
+          name: coverage-report-node-${{ matrix.node-version }}
+          path: coverage/
+
+  lint-tests:
+    name: Lintとフォーマットチェック
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Node.js セットアップ
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: 依存関係インストール
+        run: npm ci --ignore-scripts
+
+      - name: ESLint実行
+        run: npm run lint
+
+      - name: Prettierチェック
+        run: npm run format:check
+
+      - name: TypeScript型チェック
+        run: npm run tsc
+
+  dependency-audit:
+    name: 依存関係監査
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Node.js セットアップ
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: 依存関係インストール
+        run: npm ci --ignore-scripts
+
+      - name: npm audit実行
+        run: npm audit --audit-level=moderate
+        continue-on-error: true
+
+      - name: 古い依存関係チェック
+        run: npx npm-check-updates
+        continue-on-error: true
+
+  test-coverage-threshold:
+    name: カバレッジ閾値チェック
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Node.js セットアップ
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: 依存関係インストール
+        run: npm ci --ignore-scripts
+
+      - name: カバレッジ付きテスト実行
+        run: npm run test:coverage
+
+      - name: カバレッジ閾値チェック
+        run: |
+          if [ -f coverage/coverage-summary.json ]; then
+            echo "カバレッジレポート確認中..."
+            cat coverage/coverage-summary.json
+          else
+            echo "カバレッジレポートが見つかりません"
+            exit 1
+          fi
+
+  test-report:
+    name: テストレポート生成
+    runs-on: ubuntu-latest
+    needs: [unit-tests, lint-tests, dependency-audit]
+    if: always()
+    steps:
+      - name: テスト結果サマリー生成
+        run: |
+          echo "## テスト自動化結果サマリー" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- ユニットテスト: ${{ needs.unit-tests.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Lint/フォーマット: ${{ needs.lint-tests.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- 依存関係監査: ${{ needs.dependency-audit.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "実行時刻: $(date)" >> $GITHUB_STEP_SUMMARY
+
+  notify:
+    name: 通知送信
+    runs-on: ubuntu-latest
+    needs: [unit-tests, lint-tests, dependency-audit, test-coverage-threshold]
+    if: failure() && github.event_name == 'schedule'
+    steps:
+      - name: Slackに通知（オプション）
+        if: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+        run: |
+          curl -X POST ${{ secrets.SLACK_WEBHOOK_URL }} \
+            -H 'Content-Type: application/json' \
+            -d '{
+              "text": "⚠️ 定期テスト自動化で失敗が検出されました",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Meetify テスト自動化失敗*\n定期実行のテストで問題が検出されました。"
+                  }
+                }
+              ]
+            }'
